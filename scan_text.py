@@ -2,8 +2,8 @@
 
 Scan text stays the reading of the page. A second pass fills in what English
 drops: the copyright sign, any accented Latin letter Unicode defines, Turkish
-letters, and Japanese, Chinese, Korean, Tamil, Thai, Arabic, Malayalam, and
-Telugu. Quotes, dashes, currency, and other symbols are kept when the scan reads them.
+letters, and Japanese, Chinese, Korean, Tamil, Thai, Arabic, Malayalam,
+Telugu, and Cyrillic. Quotes, dashes, currency, and other symbols are kept when the scan reads them.
 """
 
 from __future__ import annotations
@@ -33,10 +33,12 @@ _MODELS = {
     "ara.traineddata": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/ara.traineddata",
     "mal.traineddata": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/mal.traineddata",
     "tel.traineddata": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/tel.traineddata",
+    "rus.traineddata": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata",
 }
 _LATIN_LANGS = "Latin+tur"
-_SCRIPT_LANGS = "jpn+chi_sim+chi_tra+kor+tam+tha+ara+mal+tel"
-_SCRIPTS = {"han", "kana", "hangul", "tamil", "thai", "arabic", "malayalam", "telugu"}
+_SCRIPT_LANGS = "jpn+chi_sim+chi_tra+kor+tam+tha+ara+mal+tel+rus"
+_SCRIPTS = {"han", "kana", "hangul", "tamil", "thai", "arabic", "malayalam", "telugu", "cyrillic"}
+_DESCENDERS = set("gpyqj")
 _TURKISH = set("\u011f\u011e\u015f\u015e\u0131\u0130")
 _COPY_TOKENS = {"0", "O", "o", "Q"}
 
@@ -89,7 +91,7 @@ def ensure_models() -> Path | None:
         return None
     print(
         "Script supplement: Latin accents, Turkish, Japanese, Chinese, "
-        "Korean, Tamil, Thai, Arabic, Malayalam, Telugu",
+        "Korean, Tamil, Thai, Arabic, Malayalam, Telugu, Cyrillic",
         flush=True,
     )
     return _TESSDATA
@@ -115,6 +117,7 @@ def _tesseract() -> Path | None:
 def apply_character_repairs(image_path: Path, lines: list[Line], tessdata: Path | None) -> str:
     """Repair copyright marks and fill scripts Scan text missed. Returns page text."""
     _repair_copyright(image_path, lines)
+    _pull_capital_fragments(lines)
     if tessdata is not None:
         _merge_special_words(lines, _read_tsv(image_path, tessdata, _LATIN_LANGS), latin=True)
         _merge_special_words(lines, _read_tsv(image_path, tessdata, _SCRIPT_LANGS), latin=False)
@@ -150,17 +153,75 @@ def _page_text(lines: list[Line]) -> str:
 
 
 def _join_line(words: list[Word]) -> str:
-    texts = [_clean_word(word.text) for word in words]
-    texts = [text for text in texts if text]
-    letters = [ch for text in texts for ch in text if ch.isalpha()]
+    """Join a visual line. A closing quote and a tight apostrophe stay on the word."""
+    kept: list[tuple[str, Word]] = []
+    for word in words:
+        text = _clean_word(word.text)
+        if not text:
+            continue
+        if len(text) >= 3 and text[-2] in ",;" and text[-1].isalpha():
+            text = text[:-1] + " " + text[-1]
+        kept.append((text, word))
+    if not kept:
+        return ""
+    gaps = [right.x - (left.x + left.w) for (_, left), (_, right) in zip(kept, kept[1:])]
+    positive = sorted(gap for gap in gaps if gap > 0)
+    typical = positive[len(positive) // 2] if positive else 12
+    close_limit = max(10, typical * 0.55)
+    parts: list[str] = []
+    items: list[Word] = []
+    for text, word in kept:
+        if parts and parts[-1].endswith("\u00a1"):
+            gap = word.x - (items[-1].x + items[-1].w)
+            if gap <= close_limit:
+                parts[-1] = parts[-1] + text
+                items[-1] = word
+                continue
+        if parts and text[:1] in "'’‘":
+            gap = word.x - (items[-1].x + items[-1].w)
+            if gap <= close_limit and parts[-1][-1:].isalpha():
+                parts[-1] = parts[-1] + text
+                continue
+        if parts and len(text) == 1 and text in {'"', "\u201d", "\u00bb"}:
+            if parts[-1].endswith(text):
+                continue
+            parts[-1] = parts[-1] + text
+            continue
+        parts.append(text)
+        items.append(word)
+    letters = [ch for text in parts for ch in text if ch.isalpha()]
     if letters and all(_script(ch) in {"han", "kana"} for ch in letters):
-        return "".join(texts)
-    return " ".join(texts)
+        return "".join(parts)
+    return " ".join(parts)
 
 
 def _clean_word(text: str) -> str:
     kept = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     return unicodedata.normalize("NFC", kept).strip()
+
+
+def _pull_capital_fragments(lines: list[Line]) -> None:
+    """Pull a capital that was cut off the end of a spaced capital word."""
+    for line in lines:
+        words = line.words
+        index = 0
+        while index < len(words) - 1:
+            left, right = words[index], words[index + 1]
+            gap = right.x - (left.x + left.w)
+            limit = max(6, int(left.h * 0.22))
+            if (
+                0 <= gap <= limit
+                and len(right.text) == 1
+                and right.text.isupper()
+                and len(left.text) >= 2
+                and left.text.isalpha()
+                and left.text[-1].isupper()
+            ):
+                left.text += right.text
+                left.w = right.x + right.w - left.x
+                del words[index + 1]
+                continue
+            index += 1
 
 
 def _repair_copyright(image_path: Path, lines: list[Line]) -> None:
@@ -740,8 +801,115 @@ def _long_acute(rows: list[bytearray], box: tuple[int, int, int, int]) -> bool:
     return fill <= 0.75
 
 
+def _is_inverted_exclamation(rows: list[bytearray], box: tuple[int, int, int, int]) -> bool:
+    """A dot over a stroke that starts at a point and widens. An i stem is full width at once."""
+    counts = _box_counts(rows, box)
+    if not counts:
+        return False
+    while counts and counts[0] == 0:
+        counts = counts[1:]
+    while counts and counts[-1] == 0:
+        counts = counts[:-1]
+    if len(counts) < 16:
+        return False
+    dot_end = 0
+    while dot_end < len(counts) and counts[dot_end] > 0:
+        dot_end += 1
+    if dot_end < 2 or dot_end > 14:
+        return False
+    gap_end = dot_end
+    while gap_end < len(counts) and counts[gap_end] == 0:
+        gap_end += 1
+    if gap_end - dot_end < 2:
+        return False
+    body = counts[gap_end:]
+    if len(body) < 10:
+        return False
+    early_n = max(4, len(body) // 5)
+    early = body[:early_n]
+    mid = body[early_n : len(body) // 2]
+    if len(mid) < 3:
+        return False
+    early_m = sorted(early)[len(early) // 2]
+    mid_m = sorted(mid)[len(mid) // 2]
+    return early_m <= max(2, mid_m * 0.55) and mid_m >= early_m + 2
+
+
+def _ink_components(rows: list[bytearray], box: tuple[int, int, int, int]) -> list[tuple[int, int, int, int]]:
+    """Connected ink blobs inside a small word box."""
+    height, width = len(rows), len(rows[0])
+    x0 = max(0, box[0])
+    y0 = max(0, box[1])
+    x1 = min(width, box[2])
+    y1 = min(height, box[3])
+    seen: set[tuple[int, int]] = set()
+    found: list[tuple[int, int, int, int]] = []
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if not rows[y][x] or (x, y) in seen:
+                continue
+            stack = [(x, y)]
+            cells: list[tuple[int, int]] = []
+            while stack:
+                cx, cy = stack.pop()
+                if (cx, cy) in seen or cx < x0 or cy < y0 or cx >= x1 or cy >= y1:
+                    continue
+                if not rows[cy][cx]:
+                    continue
+                seen.add((cx, cy))
+                cells.append((cx, cy))
+                stack.extend(((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)))
+            xs = [cell[0] for cell in cells]
+            ys = [cell[1] for cell in cells]
+            found.append((min(xs), min(ys), max(xs) + 1, max(ys) + 1))
+    return found
+
+
+def _pointed_stem(rows: list[bytearray], box: tuple[int, int, int, int]) -> bool:
+    """The body of ¡ starts at a point. An i stem is already full width."""
+    counts = _box_counts(rows, box)
+    if not counts:
+        return False
+    while counts and counts[0] == 0:
+        counts = counts[1:]
+    while counts and counts[-1] == 0:
+        counts = counts[:-1]
+    if len(counts) < 10:
+        return False
+    tip = min(counts[:3])
+    tail = sorted(counts[len(counts) // 2 :])
+    tail_m = tail[len(tail) // 2]
+    return tip <= 4 and tip + 2 <= tail_m
+
+
+def _word_is_inverted_exclamation(rows: list[bytearray], word: Word) -> bool:
+    """¡ read as i, including when the opening quote shares the word box."""
+    letters = [ch for ch in word.text if ch.isalpha() or ch.isdigit()]
+    if len(letters) != 1 or letters[0] not in "iIl1":
+        return False
+    if word.w > 56 or word.h < 20:
+        return False
+    blobs = _ink_components(rows, (word.x, word.y, word.x + word.w, word.y + word.h))
+    for dot in blobs:
+        dot_w, dot_h = dot[2] - dot[0], dot[3] - dot[1]
+        if not (2 <= dot_h <= 12 and 2 <= dot_w <= 12):
+            continue
+        for body in blobs:
+            if body == dot:
+                continue
+            gap = body[1] - dot[3]
+            body_h = body[3] - body[1]
+            if gap < 2 or gap > 16 or body_h < 12:
+                continue
+            if min(dot[2], body[2]) - max(dot[0], body[0]) < 1:
+                continue
+            if _pointed_stem(rows, body):
+                return True
+    return False
+
+
 def _is_inverted_question(rows: list[bytearray], box: tuple[int, int, int, int]) -> bool:
-    """A dot over a hook. An i has a stem about as wide as its dot."""
+    """A dot over a hook that opens left. An i stem sits under its dot; its serif is not a hook."""
     counts = _box_counts(rows, box)
     if not counts:
         return False
@@ -760,17 +928,35 @@ def _is_inverted_question(rows: list[bytearray], box: tuple[int, int, int, int])
     def span(y_start: int, y_end: int) -> int:
         ink = [x for y in range(y_start, y_end) for x in range(x0, x1) if rows[y][x]]
         return (max(ink) - min(ink) + 1) if ink else 0
+
+    def median_x(y_start: int, y_end: int) -> int | None:
+        ink = [x for y in range(y_start, y_end) for x in range(x0, x1) if rows[y][x]]
+        if not ink:
+            return None
+        ink.sort()
+        return ink[len(ink) // 2]
+
+    # The foot of i is a serif, not the flare of ¿.
+    foot = min(4, max(0, (y1 - (y0 + gap + 1)) // 5))
+    body_bottom = y1 - foot
+    if body_bottom - (y0 + gap + 1) < 10:
+        return False
     dot_w = span(y0, y0 + gap)
-    hook_w = span(y0 + gap + 1, y1)
-    mid = y0 + gap + max(1, (y1 - (y0 + gap)) // 2)
+    hook_w = span(y0 + gap + 1, body_bottom)
+    mid = y0 + gap + max(1, (body_bottom - (y0 + gap)) // 2)
     middle_w = span(y0 + gap + 1, mid)
-    bottom_w = span(mid, y1)
-    # A hook flares toward the bottom. An i stem stays the same width.
+    bottom_w = span(mid, body_bottom)
+    dot_x = median_x(y0, y0 + gap)
+    lower_x = median_x(mid, body_bottom)
+    if dot_x is None or lower_x is None:
+        return False
+    # A hook swings left of the dot. An i stem stays under it.
     return (
         2 <= dot_w <= 6
         and hook_w >= 10
         and hook_w >= dot_w * 2.2
         and bottom_w >= middle_w + 3
+        and lower_x <= dot_x - 3
     )
 
 
@@ -850,7 +1036,10 @@ def _repair_printed_accents(image_path: Path, lines: list[Line], tessdata: Path)
         detected = _printed_mark(rows, box) if char.isalpha() else None
         replacement = char
         changed = False
-        if char.isalpha() and _is_strict_macron(rows, box):
+        if char in "iIl1" and _is_inverted_exclamation(rows, box):
+            replacement = "\u00a1"
+            changed = True
+        elif char.isalpha() and _is_strict_macron(rows, box):
             replacement = _with_printed_mark(char, "\u0304")
             changed = True
         elif (
@@ -862,7 +1051,11 @@ def _repair_printed_accents(image_path: Path, lines: list[Line], tessdata: Path)
             replacement = char
             changed = True
         elif has_above and detected:
-            replacement = _with_printed_mark(char, detected)
+            # A circumflex on i is wider than the stem, so one arm is read as an acute.
+            if _skeleton(char) == "i" and "\u0302" in pieces and detected == "\u0301":
+                replacement = char
+            else:
+                replacement = _with_printed_mark(char, detected)
             changed = True
         elif has_below:
             below = _printed_below(rows, box)
@@ -889,14 +1082,38 @@ def _repair_printed_accents(image_path: Path, lines: list[Line], tessdata: Path)
                 and word.y - 6 <= (item[2] + item[4]) / 2 <= word.y + word.h + 6
             ]
             inside.sort(key=lambda item: item[1])
-            if inside and _is_inverted_question(rows, (inside[0][1], inside[0][2], inside[0][3], inside[0][4])):
-                if word.text[:1] in "iIlZz":
-                    word.text = "\u00bf" + word.text[1:]
+            marks = [item for item in inside if any(ch.isalpha() for ch in item[0]) or item[0] == "\u00a1"]
+            host_at = [index for index, ch in enumerate(word.text) if ch.isalpha()]
+            if len(marks) == len(host_at):
+                chars = list(word.text)
+                for index, item in zip(host_at, marks):
+                    if chars[index] in "iIl1" and item[0] == "\u00a1":
+                        chars[index] = "\u00a1"
+                word.text = "".join(chars)
+            first_letter = next(
+                (item for item in inside if any(ch.isalpha() for ch in item[0])),
+                None,
+            )
+            # A word that already starts with i is the letter i, not ¿.
+            if (
+                first_letter is not None
+                and first_letter[0] not in "iIl1"
+                and word.text[:1] in "iIlZz"
+                and _is_inverted_question(
+                    rows,
+                    (first_letter[1], first_letter[2], first_letter[3], first_letter[4]),
+                )
+            ):
+                word.text = "\u00bf" + word.text[1:]
             spliced = _splice_apostrophe(word.text, "".join(item[0] for item in inside))
             if spliced:
                 word.text = spliced
             letters = [(item[0], item[5]) for item in inside if any(ch.isalpha() for ch in item[0])]
             host = [char for char in word.text if char.isalpha()]
+            collapsed = _collapse_ene(word.text, [item[0] for item in letters])
+            if collapsed:
+                word.text = collapsed
+                continue
             fitted = _fit_letters(host, letters)
             if fitted is None:
                 continue
@@ -912,10 +1129,11 @@ def _repair_printed_accents(image_path: Path, lines: list[Line], tessdata: Path)
                 host_marks = unicodedata.normalize("NFD", char)
                 read_marks = unicodedata.normalize("NFD", replacement)
                 # The tail of s at the end of a word is not a dot underneath it.
+                long_word = sum(item.isalpha() for item in word.text) >= 8
                 if (
-                    index == len(letters)
-                    and "\u0323" in read_marks
+                    "\u0323" in read_marks
                     and "\u0323" not in host_marks
+                    and (index == len(letters) or long_word)
                 ):
                     rebuilt.append(char)
                     continue
@@ -933,7 +1151,117 @@ def _repair_printed_accents(image_path: Path, lines: list[Line], tessdata: Path)
                 else:
                     rebuilt.append(char)
             word.text = "".join(rebuilt)
+        for word in line.words:
+            _repair_ring_digits(rows, word, corrected)
+            if _word_is_inverted_exclamation(rows, word):
+                chars = list(word.text)
+                for index, char in enumerate(chars):
+                    if char in "iIl1":
+                        chars[index] = "\u00a1"
+                        break
+                word.text = "".join(chars)
     _insert_orphan_quotes(lines, boxes)
+
+
+def _collapse_ene(host: str, reads: list[str]) -> str | None:
+    """A tilde-n that Scan text split into f and i."""
+    host_chars = list(host)
+    out: list[str] = []
+    hi = 0
+    ri = 0
+    while hi < len(host_chars):
+        char = host_chars[hi]
+        if not char.isalpha():
+            out.append(char)
+            hi += 1
+            continue
+        if ri >= len(reads):
+            return None
+        read = reads[ri]
+        if _skeleton(char) == _skeleton(read):
+            read_marks = unicodedata.normalize("NFD", read)
+            host_marks = unicodedata.normalize("NFD", char)
+            long_word = sum(item.isalpha() for item in host) >= 8
+            if long_word and "\u0323" in read_marks and "\u0323" not in host_marks:
+                out.append(char)
+            elif char.isascii() and read[:1].islower() and _has_latin_extension(read):
+                out.append(read)
+            else:
+                out.append(char)
+            hi += 1
+            ri += 1
+            continue
+        tilde_n = (
+            hi + 1 < len(host_chars)
+            and char in "fF"
+            and host_chars[hi + 1] in "iIl1"
+            and _skeleton(read) == "n"
+            and "\u0303" in unicodedata.normalize("NFD", read)
+        )
+        if not tilde_n:
+            return None
+        out.append(read)
+        hi += 2
+        ri += 1
+    if ri != len(reads):
+        return None
+    text = "".join(out)
+    return text if text != host else None
+
+
+def _repair_ring_digits(
+    rows: list[bytearray],
+    word: Word,
+    boxes: list[tuple[str, int, int, int, int, bool]],
+) -> None:
+    """O and l beside an accent, when the ring and the stem were read as 0 and 1."""
+    if not any(ch.isalpha() and ord(ch) > 127 for ch in word.text):
+        return
+    if "0" not in word.text:
+        return
+    rings = [
+        item
+        for item in boxes
+        if item[0] == "0"
+        and word.x - 3 <= (item[1] + item[3]) / 2 <= word.x + word.w + 3
+        and word.y - 6 <= (item[2] + item[4]) / 2 <= word.y + word.h + 6
+        and _has_counter(rows, (item[1], item[2], item[3], item[4]))
+    ]
+    if not rings:
+        return
+    chars = list(word.text)
+    for index, char in enumerate(chars):
+        nxt = chars[index + 1] if index + 1 < len(chars) else ""
+        if char == "0" and (nxt.isalpha() or nxt in "1l"):
+            chars[index] = "O"
+        if (
+            char == "1"
+            and index
+            and chars[index - 1] == "O"
+            and any(item.isalpha() and ord(item) > 127 for item in chars[index + 1 :])
+        ):
+            chars[index] = "l"
+    word.text = "".join(chars)
+
+
+def _has_counter(rows: list[bytearray], box: tuple[int, int, int, int]) -> bool:
+    """A closed ring, the shape of O, rather than a solid blob."""
+    height, width = len(rows), len(rows[0])
+    x0 = max(0, box[0])
+    y0 = max(0, box[1])
+    x1 = min(width, box[2])
+    y1 = min(height, box[3])
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return False
+    cx0 = x0 + (x1 - x0) // 3
+    cx1 = x1 - (x1 - x0) // 3
+    cy0 = y0 + (y1 - y0) // 3
+    cy1 = y1 - (y1 - y0) // 3
+    area = (cx1 - cx0) * (cy1 - cy0)
+    if area <= 0:
+        return False
+    ink = sum(1 for y in range(cy0, cy1) for x in range(cx0, cx1) if rows[y][x])
+    return ink / area < 0.12
 
 
 def _insert_orphan_quotes(lines: list[Line], boxes: list[tuple[str, int, int, int, int]]) -> None:
@@ -979,18 +1307,111 @@ def _merge_latin_words(lines: list[Line], extra: list[Word]) -> None:
         if candidate.conf < 80 or not _has_latin_extension(candidate.text):
             continue
         host = _best_overlap(candidate, placed)
-        if host is None:
+        if host is None or not any(ch.isalpha() for ch in host.text):
             continue
-        same_word = _skeleton(host.text) == _skeleton(candidate.text)
-        same_ink = _overlap_ratio(candidate, host) >= 0.85
-        if host.text == candidate.text:
+        copied = _copy_marks(host.text, candidate.text)
+        if copied is None and _overlap_ratio(candidate, host) >= 0.85:
+            copied = _copy_digit_slots(host.text, candidate.text)
+        if copied and copied != host.text:
+            host.text = copied
+    _adopt_descenders(lines, extra)
+
+
+def _copy_marks(host: str, candidate: str) -> str | None:
+    """Keep the host's punctuation and copy accents onto the same letters."""
+    host_letters = [ch for ch in host if ch.isalpha()]
+    cand_letters = [ch for ch in candidate if ch.isalpha()]
+    if not host_letters or len(host_letters) != len(cand_letters):
+        return None
+    if any(_skeleton(a) != _skeleton(b) for a, b in zip(host_letters, cand_letters)):
+        return None
+    if _accent_conflict(host, candidate):
+        return None
+    if _mark_count(candidate) < _mark_count(host):
+        return None
+    copied = iter(cand_letters)
+    return "".join(next(copied) if ch.isalpha() else ch for ch in host)
+
+
+def _copy_digit_slots(host: str, candidate: str) -> str | None:
+    """A digit standing where an accented letter was printed, as in Calder6n."""
+    host_slots = [ch for ch in host if ch.isalnum()]
+    cand_letters = [ch for ch in candidate if ch.isalpha()]
+    if not host_slots or not any(ch.isdigit() for ch in host_slots):
+        return None
+    if len(host_slots) != len(cand_letters) or _mark_count(candidate) <= _mark_count(host):
+        return None
+    index = 0
+    for char in host_slots:
+        if char.isdigit():
+            index += 1
             continue
-        if _accent_conflict(host.text, candidate.text):
+        if index >= len(cand_letters) or _skeleton(char) != _skeleton(cand_letters[index]):
+            return None
+        index += 1
+    if index != len(cand_letters):
+        return None
+    copied = iter(cand_letters)
+    return "".join(next(copied) if ch.isalnum() else ch for ch in host)
+
+
+def _adopt_descenders(lines: list[Line], extra: list[Word]) -> None:
+    """Use a longer reading when the only extra letters are descenders the scan dropped."""
+    owners: list[tuple[Line, Word]] = [
+        (line, word) for line in lines for word in line.words
+    ]
+    for candidate in extra:
+        if candidate.conf < 90 or not any(ch.isalpha() for ch in candidate.text):
             continue
-        if same_word and _mark_count(candidate.text) >= _mark_count(host.text):
-            host.text = candidate.text
-        elif same_ink and _mark_count(candidate.text) > _mark_count(host.text):
-            host.text = candidate.text
+        covered: list[tuple[Line, Word]] = []
+        for line, word in owners:
+            center_x = word.x + word.w / 2
+            center_y = word.y + word.h / 2
+            if not (candidate.x - 4 <= center_x <= candidate.x + candidate.w + 4):
+                continue
+            if not (candidate.y - 4 <= center_y <= candidate.y + candidate.h + 4):
+                continue
+            if abs(word.y - candidate.y) > max(candidate.h, word.h) * 0.75:
+                continue
+            covered.append((line, word))
+        if not covered or len(covered) > 3:
+            continue
+        covered.sort(key=lambda item: item[1].x)
+        host = "".join(word.text for _, word in covered)
+        if not _descender_extension(host, candidate.text):
+            continue
+        line, first = covered[0]
+        first.text = candidate.text
+        first.x = candidate.x
+        first.w = candidate.w
+        first.h = max(first.h, candidate.h)
+        removed = {id(word) for _, word in covered[1:]}
+        for other, word in covered[1:]:
+            if word in other.words:
+                other.words.remove(word)
+        owners = [(ln, word) for ln, word in owners if id(word) not in removed]
+
+
+def _descender_extension(host: str, candidate: str) -> bool:
+    host_letters = [ch for ch in host if ch.isalpha()]
+    cand_letters = [ch for ch in candidate if ch.isalpha()]
+    if len(cand_letters) <= len(host_letters):
+        return False
+    index = 0
+    skipped: list[str] = []
+    for char in cand_letters:
+        if index < len(host_letters) and _skeleton(host_letters[index]) == _skeleton(char):
+            index += 1
+            continue
+        skipped.append(_skeleton(char))
+    if index != len(host_letters) or not skipped:
+        return False
+    if not any(char in _DESCENDERS for char in skipped):
+        return False
+    extra = [char for char in skipped if char not in _DESCENDERS]
+    if any(char not in _DESCENDERS for char in skipped[:-1]):
+        return False
+    return len(extra) <= 1
 
 
 def _letter_marks(text: str) -> list[tuple[str, str]]:
@@ -1023,7 +1444,7 @@ def _accent_conflict(host: str, candidate: str) -> bool:
 
 
 def _merge_script_lines(lines: list[Line], extra: list[Word]) -> None:
-    """Add Japanese, Chinese, Korean, Tamil, Thai, Arabic, Malayalam, and Telugu lines Scan text skipped.
+    """Add Japanese, Chinese, Korean, Tamil, Thai, Arabic, Malayalam, Telugu, and Cyrillic that Scan text skipped.
 
     One false letter on an English page is ignored. A real script line has
     several characters, and that whole line is kept in reading order.
@@ -1045,6 +1466,17 @@ def _merge_script_lines(lines: list[Line], extra: list[Word]) -> None:
             1 for word in host.words for ch in word.text if ch.isascii() and ch.isalpha()
         )
         if latin_letters >= 4:
+            # A short word in another script can sit inside an English line.
+            # It has to be ink Scan text did not already read.
+            placed = [word for line in lines for word in line.words]
+            fresh = [
+                word
+                for word in ordered
+                if all(_overlap_ratio(word, item) < 0.25 for item in placed)
+            ]
+            if fresh:
+                host.words.extend(fresh)
+                host.words.sort(key=lambda item: item.x)
             continue
         host.words = ordered
 
@@ -1167,6 +1599,8 @@ def _script(ch: str) -> str:
         return "malayalam"
     if 0x0C00 <= code <= 0x0C7F:
         return "telugu"
+    if 0x0400 <= code <= 0x04FF:
+        return "cyrillic"
     return "other"
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -62,10 +63,13 @@ def render_pdf(pdf: Path, pages_dir: Path, dpi: int) -> list[Path]:
     try:
         for index, page in enumerate(doc, start=1):
             out = pages_dir / f"page_{index:04d}.png"
-            pixmap = page.get_pixmap(dpi=_page_dpi(page, dpi), alpha=False)
-            pixmap.save(out)
+            if out.is_file() and out.stat().st_size > 1000:
+                print(f"image {index}/{doc.page_count}: {out.name} (exists)", flush=True)
+            else:
+                pixmap = page.get_pixmap(dpi=_page_dpi(page, dpi), alpha=False)
+                pixmap.save(out)
+                print(f"image {index}/{doc.page_count}: {out.name}", flush=True)
             paths.append(out)
-            print(f"image {index}/{doc.page_count}: {out.name}", flush=True)
     finally:
         doc.close()
     return paths
@@ -304,6 +308,43 @@ def write_docx(
     document.save(path)
 
 
+def _layout_path(page_txt: Path) -> Path:
+    return page_txt.with_name(page_txt.stem + "_layout.json")
+
+
+def _save_layout(path: Path, placed: list[PlacedLine]) -> None:
+    payload = [{"text": line.text, "x": line.x, "y": line.y, "w": line.w, "h": line.h} for line in placed]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _load_layout(path: Path) -> list[PlacedLine]:
+    if not path.is_file() or path.stat().st_size < 2:
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    placed: list[PlacedLine] = []
+    if not isinstance(raw, list):
+        return placed
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text", ""))
+        if not text:
+            continue
+        placed.append(
+            PlacedLine(
+                text,
+                int(item.get("x", 0)),
+                int(item.get("y", 0)),
+                max(1, int(item.get("w", 1))),
+                max(1, int(item.get("h", 1))),
+            )
+        )
+    return placed
+
+
 async def extract(pdf: Path, out_dir: Path, dpi: int) -> tuple[Path, Path]:
     pages_dir = out_dir / "pages"
     images = render_pdf(pdf, pages_dir, dpi)
@@ -314,14 +355,21 @@ async def extract(pdf: Path, out_dir: Path, dpi: int) -> tuple[Path, Path]:
     layouts: list[list[PlacedLine]] = []
     image_sizes: list[tuple[int, int]] = []
     for index, image in enumerate(images, start=1):
-        text, placed = await recognize_page(image, engine, tessdata)
         page_txt = pages_dir / f"page_{index:04d}.txt"
-        page_txt.write_text(text + "\n", encoding="utf-8")
+        layout_file = _layout_path(page_txt)
+        if page_txt.is_file() and page_txt.stat().st_size > 0:
+            text = page_txt.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+            placed = _load_layout(layout_file)
+            print(f"resume {index}/{len(images)}: {len(text)} characters", flush=True)
+        else:
+            text, placed = await recognize_page(image, engine, tessdata)
+            page_txt.write_text(text + "\n", encoding="utf-8")
+            _save_layout(layout_file, placed)
+            print(f"scan {index}/{len(images)}: {len(text)} characters", flush=True)
         pages.append((index, text))
         layouts.append(placed)
         image_sizes.append(_png_size(image))
         parts.append(f"----- Page {index} -----\n{text}")
-        print(f"scan {index}/{len(images)}: {len(text)} characters", flush=True)
     document = out_dir / f"{pdf.stem}.txt"
     document.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
     word = out_dir / f"{pdf.stem}.docx"
